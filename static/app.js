@@ -52,6 +52,7 @@ function form(fields, submit, action, cancel) {
       for (const [k, , o = {}] of fields) {
         const i = f.elements[k];
         out[k] = o.type === "checkbox" ? i.checked : o.type === "number" || o.ids ? Number(i.value) : i.value;
+        if (o.nullable && !out[k]) out[k] = null;
         if (o.type === "password" && !i.value) delete out[k];
       }
       const b = f.querySelector("button.main"); b.disabled = true;
@@ -81,9 +82,22 @@ async function door() {
   const setup = start.needs_setup;
   const fields = [setup && ["name", "Your name", { auto: "name" }], ["email", "Email", { type: "email", auto: "username" }],
     ["password", "Password", { type: "password", auto: setup ? "new-password" : "current-password", hint: setup && "At least 8 characters." }]].filter(Boolean);
-  $("app").replaceChildren(h("main.door", {}, h("div.proof", {}, h("h1", {}, "Proofdesk"),
-    h("p", {}, setup ? "Assistants draft posts for your clients. You see each one as a proof before it goes out. Create the owner account to begin." : "Sign in to your workspace."),
-    form(fields, async d => { await api("POST", setup ? "setup" : "login", d); await refresh(true); }, setup ? "Create workspace" : "Sign in"))));
+  brand(start.brand);
+  const card = h("div.proof", { id: "enter" }, h("h2", {}, setup ? "Create your workspace" : "Sign in"),
+    form(fields, async d => { await api("POST", setup ? "setup" : "login", d); await refresh(true); }, setup ? "Create workspace" : "Sign in"));
+  const teams = Object.entries(Object.groupBy(start.roles, r => r.team));
+  $("app").replaceChildren(h("main.welcome", {},
+    h("section.hero", {}, h("div", {}, h("h1", {}, "Assistants do the work. You sign it off."),
+      h("p", {}, `${name()} gives each job in your business its own assistant. They research, write, keep records and use your apps, then stop at the line where a person should decide.`)), card),
+    h("section.block", {}, h("h2", {}, `${start.roles.length} assistants ready to hire`),
+      h("dl.roles", {}, teams.map(([t, rs]) => [h("dt", {}, t), h("dd", {}, rs.map(r => r.name).join(", "))]))),
+    h("section.block", {}, h("h2", {}, "What they can do"), h("ul", {}, [
+      "Browse the web on their own screen, which you can watch and take over",
+      "Hand work to each other and report back to one Team Lead",
+      "Share a handbook, tables and files, kept apart by team",
+      "Run on a schedule, or when another app calls",
+      "Use your apps through their API or MCP",
+      "Run on the Claude or ChatGPT plan you have, move to another model at a limit, and restart after the reset"].map(t => h("li", {}, t))))));
 }
 
 // ---------- desk ----------
@@ -95,6 +109,24 @@ function jobNotice(j) {
   return h("div.notice", {}, JOB[j.state]);
 }
 
+// Actions show as one line each; the full request stays readable underneath.
+function said(m) {
+  if (m.role === "tool") return h("details", {}, h("summary", {}, "Result"), h("p.text.soft", {}, m.body));
+  return m.body.split(/(<act tool="\w+">[\s\S]*?<\/act>)/).map(part => {
+    const a = part.match(/^<act tool="(\w+)">([\s\S]*)<\/act>$/);
+    return a ? h("details", {}, h("summary", {}, `Action: ${a[1].replaceAll("_", " ")}`), h("p.text.soft", {}, a[2].trim())) : part.trim() && h("p.text", {}, part.trim());
+  });
+}
+function askCard(a) {
+  const p = JSON.parse(a.payload), send = (approve, answer = "") => act(() => api("POST", `asks/${a.id}`, { approve, answer }), a.kind === "question" ? "Answered" : approve ? "Approved" : "Declined");
+  const box = h("input", { "aria-label": "Your answer", id: `answer-${a.id}` });
+  if (a.kind === "question") return h("article.proof", {}, h("p", {}, h("strong", {}, a.title)),
+    h("div.row", {}, (Array.isArray(p.args.options) ? p.args.options : []).map(o => btn(String(o), send(true, String(o))))),
+    h("form.answer", { onsubmit: e => { e.preventDefault(); if (box.value.trim()) send(true, box.value.trim())(); } }, box, h("button.main", { type: "submit" }, "Answer")));
+  return h("article.proof", {}, h("p", {}, h("strong", {}, a.title)), h("p.text.scrap", {}, Object.entries(p.args).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v, null, 1)}`).join("\n")),
+    h("div.row", {}, btn("Approve", send(true), ".main"), btn("Decline", () => ask("Decline", [["answer", "Reason", { required: false, hint: "The assistant reads this." }]], d => api("POST", `asks/${a.id}`, { approve: false, answer: d.answer }), "Decline"))));
+}
+
 const words = t => t.toLowerCase().match(/[\p{L}\p{N}_]+/gu) || [];
 function marked(text, other) {
   const seen = new Set(words(other).filter(w => w.length > 3));
@@ -103,7 +135,7 @@ function marked(text, other) {
 const STATES = { sending: "Sending", published: "Published", approved: "Approved, ready to copy", rejected: "Rejected", unknown: "Not sure it was published" };
 
 function proof(p) {
-  const close = p.score >= B.similar_limit, open = p.state === "pending";
+  const close = p.score >= (B?.similar_limit ?? 0.6), open = p.state === "pending";
   const approve = override => act(async () => {
     const r = await api("POST", `proofs/${p.id}/approve`, { text: p.body, override });
     toast({ published: "Published", approved: "Approved, ready to copy" }[r.state] || "Not published. See the note on the proof.");
@@ -122,17 +154,22 @@ function proof(p) {
     p.state === "approved" && h("div.row", {}, btn("Copy text", act(() => navigator.clipboard.writeText(p.body), "Copied"))));
 }
 
+const DAYS = [["", "Every day"], ["mon,tue,wed,thu,fri", "Weekdays"], ["mon", "Mondays"], ["tue", "Tuesdays"], ["wed", "Wednesdays"], ["thu", "Thursdays"], ["fri", "Fridays"], ["sat", "Saturdays"], ["sun", "Sundays"], ["last", "Last day of the month"]];
+const rhythm = r => (r.at_time ? `${(DAYS.find(d => d[0] === r.days) || [0, r.days])[1]} at ${r.at_time}` : r.every_hours ? `Every ${r.every_hours} hours` : "When another app calls") + (r.enabled ? "" : " (off)");
 function routineForm(r) {
+  const days = DAYS.some(d => d[0] === (r?.days ?? "")) ? DAYS : [...DAYS, [r.days, r.days]];
   ask(r ? "Edit routine" : "Add a routine", [["prompt", "What to ask each time", { type: "area", value: r?.prompt }],
-    ["every_hours", "Repeat every (hours)", { type: "number", min: 1, value: r?.every_hours ?? 24, hint: "24 is daily, 168 is weekly. The first run is one interval from now." }],
+    ["days", "Days", { value: r?.days ?? "", options: days }], ["at_time", "Time", { type: "time", value: r ? r.at_time : "09:00", required: false, hint: "Leave empty to use hours below, or only the trigger address." }],
+    ["every_hours", "Or repeat every (hours)", { type: "number", min: 0, value: r?.every_hours ?? 0, hint: "Used when no time is set. 0 means never." }],
     ["enabled", "Routine is on", { type: "checkbox", value: r ? r.enabled : true }]],
     d => r ? api("PUT", `routines/${r.id}`, d) : api("POST", `briefs/${B.id}/routines`, d), "Save routine");
+  if (r) $("dialog").append(h("label", { style: "margin-top:1rem" }, h("span", {}, "Trigger address"), h("input", { readOnly: true, value: `${location.origin}/hooks/${r.hook}` }), h("small", {}, "Another app can start this routine by sending a POST here. Keep it secret.")));
 }
 function newBrief() {
   if (!S.clients.length) { tab = "setup"; draw(); return toast("Add a client first."); }
   ask("New chat", [["title", "What is it for?", { hint: "For example: Saturday opening" }],
     ["client_id", "Client", { ids: 1, options: S.clients.map(c => [c.id, c.name]) }],
-    ["assistant_id", "Assistant", { ids: 1, options: S.assistants.map(a => [a.id, a.name]) }]],
+    ["assistant_id", "Assistant", { ids: 1, options: S.assistants.filter(a => a.active).map(a => [a.id, a.name]) }]],
     async d => { briefId = (await api("POST", "briefs", d)).id; }, "Start chat");
 }
 
@@ -146,7 +183,8 @@ function desk() {
     h("div.row", {}, S.clients.length ? btn("New chat", newBrief, ".main") : S.me.role === "owner" ? btn("Add client", () => clientForm(), ".main") : "Ask an owner to add one."))));
 
   const auto = by(S.members, B.auto_by);
-  const thread = h("div.thread", {}, B.messages.map(m => h("div.msg." + m.role, {}, h("p", {}, h("strong", {}, m.author), h("span.soft", {}, "  " + when(m.at))), h("p.text", {}, m.body))), jobNotice(B.job));
+  const thread = h("div.thread", {}, B.messages.map(m => h("div.msg." + m.role, {}, h("p", {}, h("strong", {}, m.author), h("span.soft", {}, "  " + when(m.at))), said(m))), B.asks.filter(a => a.state === "pending").map(askCard),
+    B.children.filter(c => !c.reported).map(c => h("div.notice", {}, "Waiting for work handed over: ", btn(c.title, () => { briefId = c.id; refresh(true); }, ".plain"))), jobNotice(B.job));
   const box = h("textarea", { id: "say", "aria-label": "Message", placeholder: "Say what you need", required: true,
     onkeydown: e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.target.form.requestSubmit(); } } });
   const send = h("form.composer", { onsubmit: async e => {
@@ -154,15 +192,15 @@ function desk() {
     box.value = "";
     try { await api("POST", `briefs/${B.id}/messages`, { body }); } catch (x) { box.value = body; toast(x.message); }
     await refresh(true);
-  } }, box, h("button.main", { type: "submit" }, "Send"));
+  } }, box, talkButton(box), h("button.main", { type: "submit" }, "Send"));
   return h("main.desk", {}, list,
     h("section.talk", {}, h("div.head", {}, h("div", {}, h("h1", {}, B.title), h("p.soft", {}, `${by(S.assistants, B.assistant_id).name} for ${by(S.clients, B.client_id).name}`)),
       h("label.switch", {}, h("input", { type: "checkbox", checked: !!B.auto_by, onchange: e => { const on = e.target.checked; act(() => api("PUT", `briefs/${B.id}/auto`, { on }))(); } }),
         "Do not ask for approval in this chat"),
-      auto && h("p.red", {}, `New posts publish by themselves on ${auto.name}'s approval. Similar posts and posts over the daily limit still stop here.`),
-      h("div.row", {}, B.routines.map(r => btn(`Every ${r.every_hours} h${r.enabled ? "" : " (off)"}`, () => routineForm(r))), btn("Add a routine", () => routineForm(), ".plain"))),
+      auto && h("p.red", {}, `New posts publish by themselves on ${auto.name}'s approval. App actions run without asking too. Similar posts, posts over the daily limit and questions still stop here.`),
+      h("div.row", {}, B.routines.map(r => btn(rhythm(r), () => routineForm(r))), btn("Add a routine", () => routineForm(), ".plain"))),
       thread, send),
-    h("aside.proofs", { "aria-label": "Proofs" }, h("h2", {}, "Proofs"), B.proofs.length ? B.proofs.map(proof) : h("p", {}, "Finished posts from this chat land here to be checked.")));
+    h("aside.proofs", { "aria-label": "Proofs" }, h("h2", {}, "Proofs"), B.proofs.length ? B.proofs.map(p => proof(p)) : h("p", {}, "Finished posts from this chat land here to be checked.")));
 }
 
 // ---------- record ----------
@@ -190,13 +228,16 @@ function clientForm(c) {
 }
 function assistantForm(a) {
   ask(a ? `Edit ${a.name}` : "Add assistant", [["name", "Name", { value: a?.name }], ["instructions", "Job", { type: "area", value: a?.instructions }],
-    ["memory", "Things to remember", { type: "area", value: a?.memory, required: false }]], put("assistants", a), "Save assistant");
+    ["team", "Team", { value: a?.team, required: false, hint: "Only members of this team can see it. Leave empty to share with everyone." }],
+    ["memory", "Things to remember", { type: "area", value: a?.memory, required: false }],
+    ["model_id", "Model to try first", { ids: 1, nullable: 1, value: a?.model_id ?? 0, options: [[0, "Use the shared order"], ...S.models.map(m => [m.id, m.name])] }],
+    ["active", "Working", { type: "checkbox", value: a ? a.active : true }]], put("assistants", a), "Save assistant");
 }
 function modelForm(m) {
   ask(m ? `Edit ${m.name}` : "Add model", [["name", "Name", { value: m?.name }],
-    ["kind", "Runs through", { value: m?.kind, options: [["claude_cli", "Claude plan, signed in on this computer"], ["openai", "A web address (OpenRouter, Ollama and others)"]] }],
-    ["model", "Model", { value: m?.model, hint: "For a Claude plan: sonnet, haiku or opus." }],
-    ["base_url", "Web address", { type: "url", value: m?.base_url, required: false, hint: "For example http://localhost:11434/v1 for Ollama." }],
+    ["kind", "Runs through", { value: m?.kind, options: [["claude_cli", "Claude plan, signed in on this computer"], ["codex_cli", "ChatGPT plan, signed in to Codex on this computer"], ["openai", "An API key or web address"]] }],
+    ["model", "Model", { value: m?.model, hint: "Claude plan: sonnet, haiku or opus. ChatGPT plan: default." }],
+    ["base_url", "Web address", { type: "url", value: m?.base_url, required: false, hint: "OpenAI https://api.openai.com/v1, OpenRouter https://openrouter.ai/api/v1, Gemini https://generativelanguage.googleapis.com/v1beta/openai, Claude https://api.anthropic.com/v1, Ollama http://localhost:11434/v1" }],
     ["key_env", "Environment variable holding the key", { value: m?.key_env, required: false, hint: "The variable's name, never the key itself." }],
     ["position", "Order to try", { type: "number", min: 1, value: m?.position ?? S.models.length + 1 }],
     ["enabled", "Use this model", { type: "checkbox", value: m ? m.enabled : true }]], put("models", m), "Save model");
@@ -205,6 +246,7 @@ function memberForm(m) {
   ask(m ? `Edit ${m.name}` : "Add member", [["name", "Name", { value: m?.name }], ["email", "Email", { type: "email", value: m?.email, hint: "Use their git email so their commits are counted." }],
     ["password", m ? "New password" : "Password", { type: "password", required: !m, auto: "new-password", hint: m ? "Leave empty to keep the current one." : "At least 8 characters. Tell them in person." }],
     ["role", "Role", { value: m?.role || "member", options: [["member", "Member: writes, approves"], ["owner", "Owner: also changes setup"]] }],
+    ["teams", "Teams", { value: m?.teams, required: false, hint: "Separate with commas. Leave empty to allow every team." }],
     ["active", "Can sign in", { type: "checkbox", value: m ? m.active : true }]], put("members", m), "Save member");
 }
 function setupPage() {
@@ -217,19 +259,21 @@ function setupPage() {
       btn("Import earlier posts", () => ask(`Import posts for ${c.name}`, [["text", "Earlier posts", { type: "area", rows: 12, hint: "Put a line with only --- between posts. New proofs are compared with these." }]], d => api("POST", `clients/${c.id}/library`, d), "Import posts")), edit(clientForm, c)])),
     block("Models", "Tried from the top. When one runs out, the next takes over. When all run out, work waits and restarts after the reset.", ["Add model", modelForm], S.models.map(m => [m.name,
       !m.enabled ? "Off" : m.limited_until > Date.now() / 1000 ? h("span.red", {}, `At its limit until ${when(m.limited_until)}`) : "Ready", edit(modelForm, m)])),
-    block("Assistants", "What each assistant does and what it should remember.", ["Add assistant", assistantForm], S.assistants.map(a => [a.name, a.instructions, edit(assistantForm, a)])),
-    block("Members", "Everyone here can see every client and approve posts.", ["Add member", memberForm], S.members.map(m => [m.name, `${m.role === "owner" ? "Owner" : "Member"}, ${m.email}${m.active ? "" : ", cannot sign in"}`, edit(memberForm, m)]))));
+    block("Apps", "Services your assistants can use. Changes ask for approval first unless you turn that off.", ["Connect app", appPicker], S.connections.map(k => [k.name, `${k.url}${k.enabled ? "" : ", off"}${k.ask_first ? "" : ", does not ask first"}`, edit(appForm, k)])),
+    block("Members", "Members see shared work and the teams listed for them. An empty list means every team.", ["Add member", memberForm], S.members.map(m => [m.name, `${m.role === "owner" ? "Owner" : "Member"}, ${m.email}${m.teams ? `, ${m.teams}` : ""}${m.active ? "" : ", cannot sign in"}`, edit(memberForm, m)])),
+    mine && h("section.block", {}, h("div.row.spread", {}, h("h2", {}, "Your brand"), btn("Edit", brandForm)), h("p.soft", {}, "Show your own name and colour to your team."))));
 }
 
 // ---------- shell ----------
 function draw() {
+  const waiting = S.briefs.reduce((n, b) => n + b.open, 0);
   const old = $("say"), kept = old && old.dataset.brief === String(briefId) ? old.value : "", focused = old && document.activeElement === old;
   const t = document.querySelector(".thread"), atEnd = !t || t.scrollHeight - t.scrollTop - t.clientHeight < 60, top = t?.scrollTop;
   const side = document.querySelector(".proofs")?.scrollTop, same = old?.dataset.brief === String(briefId);
-  $("app").replaceChildren(h("div.shell", {}, h("header.top", {}, h("strong", {}, "Proofdesk"),
-    h("nav", { "aria-label": "Main" }, [["desk", "Desk"], ["record", "Record"], ["setup", "Setup"]].map(([k, n]) => h("button", { type: "button", "aria-current": tab === k ? "page" : null, onclick: () => { tab = k; draw(); } }, n))),
+  $("app").replaceChildren(h("div.shell", {}, h("header.top", {}, h("strong", {}, name()),
+    h("nav", { "aria-label": "Main" }, [["inbox", `Inbox${waiting ? ` ${waiting}` : ""}`], ["desk", "Desk"], ["team", "Assistants"], ["handbook", "Handbook"], ["tables", "Tables"], ["files", "Files"], ["record", "Record"], ["setup", "Setup"]].map(([k, n]) => h("button", { type: "button", "aria-current": tab === k ? "page" : null, onclick: () => { tab = k; draw(); } }, n))),
     btn(`Sign out ${S.me.name}`, async () => { try { await api("POST", "logout"); } catch (e) { return toast(e.message); } S = B = null; briefId = null; last = ""; door(); })),
-    { desk, record: recordPage, setup: setupPage }[tab]()));
+    { desk, inbox: inboxPage, team: teamPage, handbook: handbookPage, tables: tablesPage, files: filesPage, record: recordPage, setup: setupPage }[tab]()));
   const say = $("say"), now = document.querySelector(".thread");
   if (say) { say.dataset.brief = briefId; say.value = kept; if (focused) say.focus(); }
   if (now) now.scrollTop = atEnd || !same ? now.scrollHeight : top;
@@ -241,11 +285,10 @@ async function refresh(force) {
     if (!by(s.briefs, briefId)) briefId = s.briefs[0]?.id ?? null;
     const id = briefId, b = id ? await api("GET", `briefs/${id}`) : null;
     if (id !== briefId) return;
-    S = s; B = b;
+    S = s; B = b; brand(s.brand); notify();
     const now = JSON.stringify([s, b]);
     // Redraw only on change, and leave the Record page alone while someone reads it.
-    if (now !== last && (force || tab !== "record")) { last = now; draw(); }
+    if ((now !== last || force) && (force || tab === "desk" || tab === "inbox" || tab === "setup")) { last = now; draw(); }
   } catch (e) { if (S) toast(e.message); else if (force !== "first") throw e; }
 }
-setInterval(() => { if (S && !document.hidden && !$("dialog").open) refresh(); }, 2500);
-refresh("first").then(() => { if (!S) door(); });
+setInterval(() => { if (S && !document.hidden && !$("dialog").open && !document.activeElement?.id.startsWith("answer-")) refresh(); }, 2500);

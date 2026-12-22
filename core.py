@@ -6,7 +6,6 @@ import re
 import sqlite3
 import subprocess
 import tempfile
-import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -45,9 +44,29 @@ CREATE TABLE IF NOT EXISTS routines(id INTEGER PRIMARY KEY, brief_id INTEGER NOT
   member_id INTEGER NOT NULL REFERENCES members);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, at REAL NOT NULL, member_id INTEGER REFERENCES members,
   action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS skills(id INTEGER PRIMARY KEY, assistant_id INTEGER NOT NULL REFERENCES assistants, name TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE, team TEXT NOT NULL DEFAULT '', body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS versions(id INTEGER PRIMARY KEY, page_id INTEGER NOT NULL REFERENCES pages, body TEXT NOT NULL, author TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY, name TEXT NOT NULL, team TEXT NOT NULL DEFAULT '', data BLOB NOT NULL, author TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS grids(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, team TEXT NOT NULL DEFAULT '', columns TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS grid_rows(id INTEGER PRIMARY KEY, grid_id INTEGER NOT NULL REFERENCES grids, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS asks(id INTEGER PRIMARY KEY, brief_id INTEGER NOT NULL REFERENCES briefs, kind TEXT NOT NULL, title TEXT NOT NULL,
+  payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', answer TEXT NOT NULL DEFAULT '', decided_by INTEGER REFERENCES members, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, url TEXT NOT NULL,
+  key_env TEXT NOT NULL, headers TEXT NOT NULL, ask_first INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'record is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'record is append-only'); END;
 """
+
+
+# Columns added after the first release, so an existing database keeps working.
+ADDED = {
+    "members": {"teams": "TEXT NOT NULL DEFAULT ''"},  # comma-separated; empty means every team
+    "assistants": {"team": "TEXT NOT NULL DEFAULT ''", "model_id": "INTEGER REFERENCES models", "active": "INTEGER NOT NULL DEFAULT 1"},
+    "briefs": {"parent_id": "INTEGER REFERENCES briefs", "reported": "INTEGER NOT NULL DEFAULT 0"},
+    "routines": {"days": "TEXT NOT NULL DEFAULT ''", "at_time": "TEXT NOT NULL DEFAULT ''", "hook": "TEXT NOT NULL DEFAULT ''"},
+}
 
 
 @contextmanager
@@ -72,10 +91,22 @@ def init():
     c = sqlite3.connect(DB)
     c.execute("PRAGMA journal_mode=WAL")
     c.executescript(SCHEMA)
+    for table, columns in ADDED.items():
+        have = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns.items():
+            if name not in have:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    c.commit()
     c.close()
     with tx() as c:
         # Model calls have no side effects, so an interrupted job is safe to run again.
         c.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+        # An approved action may already have happened, so tell the assistant instead of repeating it.
+        for a in c.execute("SELECT * FROM asks WHERE state='running'").fetchall():
+            c.execute("UPDATE asks SET state='done' WHERE id=?", (a["id"],))
+            c.execute("INSERT INTO messages(brief_id,role,author,body,at) VALUES(?,'tool','Proofdesk',?,?)",
+                      (a["brief_id"], f"Stopped during: {a['title']}. It may or may not have happened. Check before repeating it.", time.time()))
+            c.execute("INSERT INTO jobs(brief_id) VALUES(?)", (a["brief_id"],))
         # A delivery has side effects, so a person must check it.
         c.execute("UPDATE proofs SET state='unknown', note='Proofdesk stopped while sending. Check the channel.' WHERE state='sending'")
 
@@ -187,6 +218,27 @@ def ask_claude_cli(model, system, prompt):
     raise ModelError(text.strip()[:200] or "Claude returned nothing")
 
 
+def ask_codex_cli(model, system, prompt):
+    with tempfile.TemporaryDirectory() as cwd:
+        answer = os.path.join(cwd, "answer.txt")
+        cmd = ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
+               "--output-last-message", answer, *(["--model", model["model"]] if model["model"] != "default" else []), "-"]
+        try:
+            r = subprocess.run(cmd, input=system + "\n\n" + prompt, capture_output=True, text=True, timeout=300, cwd=cwd)
+        except FileNotFoundError:
+            raise ModelError("Codex is not installed on this computer")
+        except subprocess.TimeoutExpired:
+            raise ModelError("ChatGPT took longer than 5 minutes")
+        if r.returncode == 0 and os.path.exists(answer):
+            with open(answer, encoding="utf-8") as f:
+                if text := f.read().strip():
+                    return text
+    said = (r.stderr + r.stdout).strip()
+    if re.search(r"usage limit|rate limit|quota", said, re.I):
+        raise LimitError("ChatGPT plan limit reached", reset_time(said), True)
+    raise ModelError(said[-200:] or "ChatGPT returned nothing")
+
+
 def ask_openai_style(model, system, prompt):
     key = os.environ.get(model["key_env"], "") if model["key_env"] else ""
     if model["key_env"] and not key:
@@ -211,13 +263,14 @@ def ask_openai_style(model, system, prompt):
     return text
 
 
-ADAPTERS = {"claude_cli": ask_claude_cli, "openai": ask_openai_style}
+ADAPTERS = {"claude_cli": ask_claude_cli, "codex_cli": ask_codex_cli, "openai": ask_openai_style}
 
 
-def ask(system, prompt):
+def ask(system, prompt, prefer=None):
     """Try models in order. Returns (text, model name). Raises LimitError when the only way forward is to wait."""
     with tx() as c:
         models = [dict(m) for m in c.execute("SELECT * FROM models WHERE enabled=1 ORDER BY position,id")]
+    models.sort(key=lambda m: m["id"] != prefer)  # stable: the rest keep their order
     if not models:
         raise ModelError("No model is switched on. Add one in Setup.")
     limited_accounts, waits, errors = {}, [], []
@@ -307,93 +360,3 @@ def _deliver(p):
     if r.status_code >= 500:
         return "unknown", f"The publishing service failed (HTTP {r.status_code}). Check the channel."
     return "pending", f"The publishing service refused it (HTTP {r.status_code}). Nothing was published."
-
-
-# ---------- worker ----------
-def enqueue(c, brief_id, author, body):
-    c.execute("INSERT INTO messages(brief_id,role,author,body,at) VALUES(?,'user',?,?,?)", (brief_id, author, body, time.time()))
-    # One unfinished job reads the whole thread, so follow-up messages share it.
-    if not c.execute("SELECT 1 FROM jobs WHERE brief_id=? AND state IN ('queued','waiting')", (brief_id,)).fetchone():
-        c.execute("INSERT INTO jobs(brief_id) VALUES(?)", (brief_id,))
-
-
-def due_routines():
-    now = time.time()
-    with tx() as c:
-        for r in c.execute("""SELECT r.*, m.name FROM routines r JOIN members m ON m.id=r.member_id
-                              WHERE r.enabled=1 AND m.active=1 AND r.next_run<=?""", (now,)).fetchall():
-            c.execute("UPDATE routines SET next_run=? WHERE id=?", (now + r["every_hours"] * 3600, r["id"]))
-            busy = c.execute("SELECT 1 FROM jobs WHERE brief_id=? AND state IN ('queued','running','waiting')", (r["brief_id"],)).fetchone()
-            if not busy:
-                enqueue(c, r["brief_id"], f"{r['name']} (routine)", r["prompt"])
-
-
-def run_next():
-    """Run one due job. Returns False when there is nothing to do."""
-    with tx() as c:
-        job = c.execute("SELECT * FROM jobs WHERE state IN ('queued','waiting') AND run_after<=? ORDER BY id LIMIT 1", (time.time(),)).fetchone()
-        if not job:
-            return False
-        c.execute("UPDATE jobs SET state='running', note='' WHERE id=?", (job["id"],))
-        b = c.execute("""SELECT b.*, c.name client, c.voice, a.name assistant, a.instructions, a.memory FROM briefs b
-                         JOIN clients c ON c.id=b.client_id JOIN assistants a ON a.id=b.assistant_id WHERE b.id=?""", (job["brief_id"],)).fetchone()
-        thread = c.execute("SELECT * FROM (SELECT * FROM messages WHERE brief_id=? ORDER BY id DESC LIMIT 20) ORDER BY id", (b["id"],)).fetchall()
-        recent = c.execute("""SELECT body FROM proofs WHERE client_id=? AND state IN ('published','approved')
-                              ORDER BY id DESC LIMIT 10""", (b["client_id"],)).fetchall()
-    system = f"""You are {b['assistant']}, working for the client {b['client']}.
-{b['instructions']}
-
-What you have been told to remember:
-{b['memory'] or 'Nothing yet.'}
-
-The client's voice and rules:
-{b['voice'] or 'None given.'}
-
-Already published. Do not repeat these:
-{chr(10).join('- ' + r['body'][:500] for r in recent) or 'Nothing yet.'}
-
-You cannot publish. Put each finished, ready-to-publish post between <post> and </post>, with nothing but the post inside.
-Use those tags only for finished posts. Never invent facts, figures or quotes about the client; ask when something is missing."""
-    prompt = "\n\n".join(f"{m['author']}: {m['body']}" for m in thread) + f"\n\nReply as {b['assistant']}."
-    try:
-        text, used = ask(system, prompt)
-    except LimitError as e:
-        with tx() as c:
-            c.execute("UPDATE jobs SET state='waiting', run_after=?, note=? WHERE id=?", (e.until, str(e), job["id"]))
-        return True
-    except ModelError as e:
-        with tx() as c:
-            c.execute("UPDATE jobs SET state='failed', note=? WHERE id=?", (str(e), job["id"]))
-        return True
-    made = []
-    with tx() as c:
-        c.execute("INSERT INTO messages(brief_id,role,author,body,at) VALUES(?,'assistant',?,?,?)",
-                  (b["id"], b["assistant"], re.sub(r"</?post>", "", text).strip(), time.time()))
-        for body in filter(None, (s.strip() for s in re.findall(r"<post>(.*?)</post>", text, re.S))):
-            pid = c.execute("INSERT INTO proofs(brief_id,client_id,body) VALUES(?,?,?)", (b["id"], b["client_id"], body)).lastrowid
-            score, match = closest(c, b["client_id"], body, pid)
-            c.execute("UPDATE proofs SET score=?, match=? WHERE id=?", (score, match, pid))
-            made.append((pid, body))
-        c.execute("UPDATE jobs SET state='done', note=? WHERE id=?", (used, job["id"]))
-        log(c, None, "wrote a reply", b["title"], f"{used}, {len(made)} proof(s)")
-        # Read the switch again: it may have changed while the model was writing.
-        auto = c.execute("SELECT m.id FROM briefs b JOIN members m ON m.id=b.auto_by AND m.active=1 WHERE b.id=?", (b["id"],)).fetchone()
-    for pid, body in made if auto else []:
-        try:
-            publish(pid, auto["id"], body, auto=True)
-        except Held:
-            pass  # the reason is saved on the proof, which stays pending for a person
-    return True
-
-
-def worker(stop: threading.Event):
-    """shortcut: one job at a time in one process; move to a Postgres queue when agencies share a server."""
-    while not stop.is_set():
-        try:
-            due_routines()
-            busy = run_next()
-        except Exception as e:  # keep the loop alive; the job is retried after a restart
-            print("worker error:", repr(e), flush=True)
-            busy = False
-        if not busy:
-            stop.wait(1)

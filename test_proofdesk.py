@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import agent
 import app as web
 import core
 
@@ -25,7 +26,7 @@ def cl(monkeypatch):
         with TestClient(web.app) as c:
             assert c.post("/api/setup", json={"name": "Asha", "email": "asha@x.test", "password": "password1"}).status_code == 200
             c.post("/api/clients", json={"name": "Clay Co", "webhook_url": "https://hook.test/a", "daily_cap": 3})
-            c.post("/api/briefs", json={"title": "Launch", "client_id": 1, "assistant_id": 1})
+            c.post("/api/briefs", json={"title": "Launch", "client_id": 2, "assistant_id": 1})
             yield c
 
 
@@ -57,9 +58,9 @@ def hook(monkeypatch, status=200, error=None):
 
 def write(cl, monkeypatch, *posts):
     says(monkeypatch, "Here:" + "".join(f"<post>{p}</post>" for p in posts))
-    cl.post("/api/briefs/1/messages", json={"body": "write"})
-    assert core.run_next()
-    return cl.get("/api/briefs/1").json()
+    cl.post("/api/briefs/2/messages", json={"body": "write"})
+    assert agent.run_next()
+    return cl.get("/api/briefs/2").json()
 
 
 def test_similarity():
@@ -95,27 +96,27 @@ def test_claude_limit_is_recognised(monkeypatch):
 def test_switches_model_then_waits_then_restarts(cl, monkeypatch):
     soon = time.time() + 1000
     used = says(monkeypatch, core.LimitError("out", soon), "hello")
-    cl.post("/api/briefs/1/messages", json={"body": "hi"})
-    core.run_next()
+    cl.post("/api/briefs/2/messages", json={"body": "hi"})
+    agent.run_next()
     assert used == ["Claude Sonnet", "Claude Haiku"]
-    assert cl.get("/api/briefs/1").json()["job"]["note"] == "Claude Haiku"
+    assert cl.get("/api/briefs/2").json()["job"]["note"] == "Claude Haiku"
 
     used = says(monkeypatch, core.LimitError("out", soon + 500), "back again")
-    cl.post("/api/briefs/1/messages", json={"body": "more"})
-    core.run_next()
-    job = cl.get("/api/briefs/1").json()["job"]
+    cl.post("/api/briefs/2/messages", json={"body": "more"})
+    agent.run_next()
+    job = cl.get("/api/briefs/2").json()["job"]
     assert used == ["Claude Haiku"] and job["state"] == "waiting" and job["run_after"] == soon
     core.init()  # the wait survives a restart
-    assert core.run_next() is False
+    assert agent.run_next() is False
     monkeypatch.setattr(core.time, "time", lambda: soon + 1)
-    assert core.run_next() and used == ["Claude Haiku", "Claude Sonnet"]
-    assert cl.get("/api/briefs/1").json()["job"]["state"] == "done"
+    assert agent.run_next() and used == ["Claude Haiku", "Claude Sonnet"]
+    assert cl.get("/api/briefs/2").json()["job"]["state"] == "done"
 
 
 def test_account_limit_skips_sibling_models(cl, monkeypatch):
     used = says(monkeypatch, core.LimitError("out", time.time() + 99, whole_account=True))
-    cl.post("/api/briefs/1/messages", json={"body": "hi"})
-    core.run_next()
+    cl.post("/api/briefs/2/messages", json={"body": "hi"})
+    agent.run_next()
     assert used == ["Claude Sonnet"]
 
 
@@ -130,7 +131,7 @@ def test_approval_sends_exact_text_once(cl, monkeypatch):
 
 def test_auto_publish_stops_on_similar_and_cap(cl, monkeypatch):
     sent = hook(monkeypatch)
-    cl.put("/api/briefs/1/auto", json={"on": True})
+    cl.put("/api/briefs/2/auto", json={"on": True})
     b = write(cl, monkeypatch, POST, POST + " today", OTHER)
     assert sent == [POST, OTHER]
     held = b["proofs"][1]
@@ -139,12 +140,12 @@ def test_auto_publish_stops_on_similar_and_cap(cl, monkeypatch):
     assert cl.post("/api/proofs/2/approve", json={"text": POST + " today", "override": True}).status_code == 200
     b = write(cl, monkeypatch, "Winter mugs are back in the shop, glazed by hand in forest green")
     assert b["proofs"][0]["state"] == "pending" and "limit of 3" in b["proofs"][0]["note"]
-    cl.put("/api/briefs/1/auto", json={"on": False})
+    cl.put("/api/briefs/2/auto", json={"on": False})
     assert len(sent) == 3
 
 
 def test_imported_posts_are_checked(cl, monkeypatch):
-    assert cl.post("/api/clients/1/library", json={"text": OTHER + "\n---\n" + POST}).json() == {"added": 2}
+    assert cl.post("/api/clients/2/library", json={"text": OTHER + "\n---\n" + POST}).json() == {"added": 2}
     assert write(cl, monkeypatch, POST)["proofs"][0]["score"] == 1
 
 
@@ -158,11 +159,11 @@ def test_failed_delivery_is_never_retried_blindly(cl, monkeypatch, kw, state):
 
 def test_members_and_record(cl):
     cl.post("/api/members", json={"name": "Ben", "email": "ben@x.test", "password": "password2"})
-    cl.put("/api/clients/1", json={"name": "Clay Co", "webhook_url": "https://hook.test/secret", "daily_cap": 9})
+    cl.put("/api/clients/2", json={"name": "Clay Co", "webhook_url": "https://hook.test/secret", "daily_cap": 9})
     cl.post("/api/login", json={"email": "ben@x.test", "password": "password2"})
     assert cl.post("/api/clients", json={"name": "Nope"}).status_code == 403
     assert cl.get("/api/state").json()["clients"][0]["webhook_url"] == ""
-    cl.post("/api/briefs/1/messages", json={"body": "from Ben"})
+    cl.post("/api/briefs/2/messages", json={"body": "from Ben"})
     rec = cl.get("/api/record?member_id=2").json()
     assert [i["who"] for i in rec["items"]] == ["Ben"]
     everyone = cl.get("/api/record").text
@@ -174,10 +175,164 @@ def test_members_and_record(cl):
 
 
 def test_routine_runs_once_per_interval(cl, monkeypatch):
-    cl.post("/api/briefs/1/routines", json={"prompt": "weekly idea", "every_hours": 1})
+    cl.post("/api/briefs/2/routines", json={"prompt": "weekly idea", "every_hours": 1})
     later = time.time() + 3700
     monkeypatch.setattr(core.time, "time", lambda: later)
-    core.due_routines()
-    core.due_routines()
+    agent.due_routines()
+    agent.due_routines()
     with core.tx() as c:
         assert c.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+
+
+def act(name, **args):
+    return f'<act tool="{name}">{json.dumps(args)}</act>'
+
+
+def go(cl, monkeypatch, *replies, body="go"):
+    says(monkeypatch, *replies)
+    cl.post("/api/briefs/2/messages", json={"body": body})
+    while agent.run_next():
+        pass
+    return cl.get("/api/briefs/2").json()
+
+
+def test_actions_run_and_feed_back(cl, monkeypatch):
+    b = go(cl, monkeypatch, act("write_table", table="leads", rows=[{"name": "Ana"}]) + act("read_table", table="leads"),
+           act("write_table", table="leads", rows=[{"id": 1, "score": 5}]), "All saved.")
+    assert [m["role"] for m in b["messages"]] == ["user", "assistant", "tool", "tool", "assistant", "tool", "assistant"]
+    assert cl.get("/api/grids/1").json()["rows"] == [{"id": 1, "name": "Ana", "score": 5}]
+    b = go(cl, monkeypatch, '<act tool="read_table">{oops}</act><act tool="nope">{}</act>' + act("read_table"), "Sorry.")
+    assert "could not be read" in b["messages"][-4]["body"] and "no action called" in b["messages"][-3]["body"] and "needs" in b["messages"][-2]["body"]
+
+
+def test_risky_action_waits_for_a_person(cl, monkeypatch):
+    calls = []
+    monkeypatch.setattr(agent.httpx, "request", lambda m, url, **k: calls.append((m, url)) or httpx.Response(200, text="made"))
+    cl.post("/api/connections", json={"name": "CRM", "kind": "http", "url": "https://crm.test/v1"})
+    make = act("call_api", app="crm", method="POST", path="/contacts", body={})
+    go(cl, monkeypatch, make + act("call_api", app="crm", method="GET", path="/me"))
+    assert calls == [("GET", "https://crm.test/v1/me")]
+    ask = cl.get("/api/inbox").json()["asks"][0]
+    says(monkeypatch, "Done.")
+    assert cl.post(f"/api/asks/{ask['id']}", json={"approve": True}).status_code == 200
+    assert cl.post(f"/api/asks/{ask['id']}", json={"approve": True}).status_code == 409
+    while agent.run_next():
+        pass
+    assert calls[1:] == [("POST", "https://crm.test/v1/contacts")]
+    go(cl, monkeypatch, make)
+    says(monkeypatch, "Understood.")
+    cl.post("/api/asks/2", json={"approve": False, "answer": "wrong list"})
+    while agent.run_next():
+        pass
+    assert len(calls) == 2 and "wrong list" in cl.get("/api/briefs/2").text
+    cl.put("/api/briefs/2/auto", json={"on": True})
+    go(cl, monkeypatch, make, "Done.")
+    assert len(calls) == 3
+    go(cl, monkeypatch, act("call_api", app="crm", method="GET", path="@evil.test/"), "Ok.")
+    assert len(calls) == 3
+
+
+def test_question_even_when_approval_is_off(cl, monkeypatch):
+    cl.put("/api/briefs/2/auto", json={"on": True})
+    go(cl, monkeypatch, act("ask_person", question="Which city?", options=["Leeds"]))
+    says(monkeypatch, "Leeds it is.")
+    cl.post("/api/asks/1", json={"answer": "Leeds"})
+    agent.run_next()
+    assert cl.get("/api/briefs/2").json()["messages"][-1]["body"] == "Leeds it is."
+
+
+def test_hand_over_returns_the_answer(cl, monkeypatch):
+    cl.post("/api/assistants", json={"name": "Researcher", "instructions": "x"})
+    b = go(cl, monkeypatch, act("hand_over", to="researcher", task="count"), "42", "They said 42.")
+    assert [m["body"] for m in b["messages"][-2:]] == ["42", "They said 42."] and b["children"][0]["reported"] == 1
+
+
+def test_step_limit(cl, monkeypatch):
+    b = go(cl, monkeypatch, *[act("remember", text="x")] * 30)
+    assert b["job"]["state"] == "failed" and "15 steps" in b["job"]["note"]
+
+
+def test_teams_are_kept_apart(cl, monkeypatch):
+    cl.post("/api/assistants", json={"name": "Money", "instructions": "x", "team": "Finance"})
+    cl.post("/api/briefs", json={"title": "Pay", "client_id": 1, "assistant_id": 2})
+    cl.post("/api/pages", json={"title": "Salaries", "body": "secret", "team": "Finance"})
+    cl.post("/api/files?name=pay.csv&team=Finance", content=b"secret")
+    says(monkeypatch, act("ask_person", question="secret?"))
+    cl.post("/api/briefs/3/messages", json={"body": "secret"})
+    agent.run_next()
+    cl.post("/api/members", json={"name": "Ben", "email": "ben@x.test", "password": "password2", "teams": "Sales"})
+    cl.post("/api/login", json={"email": "ben@x.test", "password": "password2"})
+    for path in ("briefs/3", "assistants/2", "pages/1/versions", "files/1"):
+        assert cl.get("/api/" + path).status_code == 404, path
+    for path in ("state", "inbox", "shared", "record"):
+        assert "secret" not in cl.get("/api/" + path).text and "Salaries" not in cl.get("/api/" + path).text
+    assert cl.post("/api/asks/1", json={"answer": "x"}).status_code == 404
+    assert cl.post("/api/pages", json={"title": "x", "team": "Finance"}).status_code == 403
+
+
+def test_next_run():
+    tue = datetime(2026, 12, 22, 10, 0).timestamp()
+    at = lambda **r: datetime.fromtimestamp(agent.next_run({"every_hours": 0, "days": "", "at_time": ""} | r, tue))
+    assert at(at_time="09:00") == datetime(2026, 12, 23, 9)
+    assert at(at_time="11:00", days="tue") == datetime(2026, 12, 22, 11)
+    assert at(at_time="09:00", days="mon,tue") == datetime(2026, 12, 28, 9)
+    assert at(at_time="18:00", days="last") == datetime(2026, 12, 31, 18)
+    assert agent.next_run({"every_hours": 0, "days": "", "at_time": ""}, tue) == agent.NEVER
+
+
+def test_trigger_address(cl, monkeypatch):
+    cl.post("/api/briefs/2/routines", json={"prompt": "welcome them"})
+    token = cl.get("/api/briefs/2").json()["routines"][0]["hook"]
+    cl.cookies.clear()
+    assert cl.post("/hooks/wrong", content="x").status_code == 404
+    assert cl.post(f"/hooks/{token}", content="Ana joined").status_code == 200
+    with core.tx() as c:
+        assert "Ana joined" in c.execute("SELECT body FROM messages").fetchone()[0]
+
+
+def test_uploads(cl):
+    import io, zipfile
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("brand/voice.md", "Plain"), f.writestr("logo.png", "x")
+    assert cl.post("/api/files?name=a.zip&into=handbook", content=z.getvalue()).json() == {"count": 1}
+    assert cl.post("/api/files?name=people.csv&into=table", content=b"name,age\nAna,3\n").json() == {"count": 1}
+    assert cl.post("/api/files?name=b.zip&into=handbook", content=b"junk").status_code == 422
+    cl.put("/api/pages/1", json={"title": "brand/voice", "body": "Plainer"})
+    assert [v["body"] for v in cl.get("/api/pages/1/versions").json()] == ["Plainer", "Plain"]
+
+
+def test_private_addresses_are_blocked():
+    for url in ("http://127.0.0.1/", "http://169.254.169.254/x", "http://[::1]/", "file:///etc/passwd", "http://10.0.0.1"):
+        with pytest.raises(agent.ToolError):
+            agent.check_public(url)
+
+
+def test_mcp_client(monkeypatch):
+    from contextlib import contextmanager
+
+    @contextmanager
+    def stream(method, url, json, headers, timeout):
+        if json["method"] == "initialize":
+            r = httpx.Response(200, json={"id": json["id"], "result": {"protocolVersion": "2025-06-18"}}, headers={"mcp-session-id": "s1"})
+        elif "id" not in json:
+            r = httpx.Response(202)
+        else:
+            assert headers["Mcp-Session-Id"] == "s1"
+            r = httpx.Response(200, text='event: message\ndata: {"id": 2, "result": {"tools": [{"name": "add"}]}}\n\n', headers={"content-type": "text/event-stream"})
+        yield r
+    monkeypatch.setattr(agent.httpx, "stream", stream)
+    assert agent.Mcp({"url": "https://m.test", "key_env": "", "headers": ""}).send("tools/list", {})["tools"][0]["name"] == "add"
+
+
+def test_old_database_is_upgraded(monkeypatch, tmp_path):
+    import sqlite3
+    monkeypatch.setattr(core, "DB", str(tmp_path / "old.db"))
+    c = sqlite3.connect(core.DB)
+    c.executescript("""CREATE TABLE assistants(id INTEGER PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL, memory TEXT NOT NULL);
+                       INSERT INTO assistants VALUES(1,'Social writer','x','kept');""")
+    c.close()
+    core.init()
+    core.init()
+    with core.tx() as c:
+        assert tuple(c.execute("SELECT memory,team,active FROM assistants").fetchone()) == ("kept", "", 1)

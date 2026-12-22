@@ -69,3 +69,15 @@ dialog{border:0;padding:1.5rem;width:min(560px,calc(100% - 2rem));color:var(--in
 #toast:empty{display:none}
 @media(max-width:1000px){body{height:auto}.shell{min-height:100dvh}.desk{grid-template-columns:minmax(0,1fr)}.desk>*{overflow:visible}
   .list{border:0}.list ul{max-height:11rem;overflow:auto}.thread{max-height:60vh}header.top{flex-wrap:wrap;gap:.25rem 1rem;padding:.5rem .75rem}}
+
+.welcome{max-width:1080px;margin:auto;padding:4rem 1.5rem;display:grid;gap:2rem}
+.hero{display:grid;grid-template-columns:1fr min(380px,100%);gap:3rem;align-items:center}
+.hero h1{font-size:clamp(2.2rem,5vw,3.6rem);line-height:1.05;letter-spacing:-.02em;margin-bottom:1rem;text-wrap:balance}.hero p{font-size:1.15rem;max-width:52ch}
+.roles{display:grid;grid-template-columns:auto 1fr;gap:.35rem 1.5rem;margin:0}.roles dt{font-weight:700}.roles dd{margin:0}
+.grow{flex:1;min-width:0}.row.spread>.grow+button{flex:none}
+.hire{padding:.75rem 0;border-bottom:1px solid var(--grid)}.block p{max-width:75ch}
+.answer{display:flex;gap:.6rem}.scrap{background:#f1f7fa;padding:.6rem .8rem;max-height:14rem;overflow:auto}
+.screen{width:100%;border:1px solid var(--ink);cursor:crosshair}
+section>.proof{margin-top:.6rem}.thread .proof{border:1px solid var(--line);margin:.4rem}
+a{color:var(--blue)}
+@media(max-width:800px){.hero{grid-template-columns:minmax(0,1fr)}.welcome{padding-top:2rem}header.top nav{flex-wrap:wrap;flex:auto}}
