@@ -196,11 +196,20 @@ def reset_time(text, now=None):
 
 def ask_claude_cli(model, system, prompt):
     # No tools, no MCP servers, no project files: the model can only write text back.
-    cmd = ["claude", "-p", "--output-format", "json", "--tools", "", "--strict-mcp-config", "--safe-mode",
-           "--no-session-persistence", f"--model={model['model']}", f"--system-prompt={system}"]
+    prompt = "Conversation so far:\n\n" + prompt  # also keeps a leading dash from looking like an option
+    # Piped input did not reach Claude on Windows, so send it as an argument. Windows allows about 32,000 characters
+    # in a command; longer chats come from a file.
+    short = len(prompt) < 15000
     try:
         with tempfile.TemporaryDirectory() as cwd:
-            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=300, cwd=cwd)
+            for name, text in (("system.txt", system), ("prompt.txt", prompt)):
+                with open(os.path.join(cwd, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            cmd = ["claude", "-p", *([prompt] if short else []), "--output-format", "json", "--tools", "", "--strict-mcp-config",
+                   "--safe-mode", "--no-session-persistence", f"--model={model['model']}",
+                   "--system-prompt-file", os.path.join(cwd, "system.txt")]
+            with open(os.devnull if short else os.path.join(cwd, "prompt.txt"), "rb") as stdin:
+                r = subprocess.run(cmd, stdin=stdin, capture_output=True, encoding="utf-8", errors="replace", timeout=300, cwd=cwd)
     except FileNotFoundError:
         raise ModelError("Claude Code is not installed on this computer")
     except subprocess.TimeoutExpired:
@@ -224,7 +233,7 @@ def ask_codex_cli(model, system, prompt):
         cmd = ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
                "--output-last-message", answer, *(["--model", model["model"]] if model["model"] != "default" else []), "-"]
         try:
-            r = subprocess.run(cmd, input=system + "\n\n" + prompt, capture_output=True, text=True, timeout=300, cwd=cwd)
+            r = subprocess.run(cmd, input=system + "\n\n" + prompt, capture_output=True, encoding="utf-8", errors="replace", timeout=300, cwd=cwd)
         except FileNotFoundError:
             raise ModelError("Codex is not installed on this computer")
         except subprocess.TimeoutExpired:

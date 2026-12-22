@@ -336,3 +336,15 @@ def test_old_database_is_upgraded(monkeypatch, tmp_path):
     core.init()
     with core.tx() as c:
         assert tuple(c.execute("SELECT memory,team,active FROM assistants").fetchone()) == ("kept", "", 1)
+
+
+@pytest.mark.parametrize("prompt", ["hello \u0928\u092e\u0938\u094d\u0924\u0947", "x" * 40000])
+def test_claude_gets_the_whole_chat(monkeypatch, prompt):
+    def run(cmd, stdin, **k):
+        with open(cmd[cmd.index("--system-prompt-file") + 1], encoding="utf-8") as f:
+            assert f.read() == "rules"
+        got = cmd[2] if len(prompt) < 15000 else stdin.read().decode()
+        assert got.endswith(prompt) and sum(map(len, cmd)) < 32000
+        return SimpleNamespace(stdout=json.dumps({"is_error": False, "result": "ok"}), stderr="")
+    monkeypatch.setattr(core.subprocess, "run", run)
+    assert core.ask_claude_cli({"model": "sonnet"}, "rules", prompt) == "ok"

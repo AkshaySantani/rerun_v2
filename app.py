@@ -866,7 +866,7 @@ def put_brand(d: BrandIn, me: Owner):
 def commits():
     try:
         out = subprocess.run(["git", "-C", REPO, "log", "-n", "300", "--format=%h%x1f%an%x1f%ae%x1f%at%x1f%s"],
-                             capture_output=True, text=True, timeout=10, check=True).stdout
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=10, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return []
     return [dict(zip(("hash", "author", "email", "at", "subject"), l.split("\x1f"))) for l in out.splitlines()]
