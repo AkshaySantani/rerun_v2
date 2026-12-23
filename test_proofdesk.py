@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 os.environ["PROOFDESK_WORKER"] = "0"
@@ -78,6 +78,8 @@ def test_reset_time():
     assert at("resets 9am") == datetime(2026, 12, 23, 9)
     assert at("You've hit your weekly limit \u00b7 resets Mon 12:00am") == datetime(2026, 12, 28)
     assert at("resets Jan 3, 3pm") == datetime(2027, 1, 3, 15)
+    zoned = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc).timestamp()
+    assert core.reset_time("resets 7:30pm (Asia/Kolkata)", zoned) == zoned + 2 * 3600 + 30  # Windows needs tzdata for this
     assert core.reset_time("limit", now) == now + core.UNKNOWN_RESET_WAIT
     assert core.reset_time("resets 3pm (Nowhere/Bad)", now) == now + core.UNKNOWN_RESET_WAIT
 
