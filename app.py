@@ -13,7 +13,7 @@ import time
 import zipfile
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 from urllib.parse import quote
 
@@ -948,7 +948,7 @@ def mcp_record(d):
         raise ValueError("No member has that id. Leave member_id out to see the list.")
     # Email addresses stay here: the caller hands what it reads to its own model.
     return {"people": [{k: v for k, v in p.items() if k != "email"} for p in r["people"]],
-            "items": [i | {"at": datetime.fromtimestamp(i["at"]).astimezone().isoformat(timespec="seconds")} for i in r["items"][:d.limit]]}
+            "items": [i | {"at": datetime.fromtimestamp(i["at"], timezone.utc).astimezone().isoformat(timespec="seconds")} for i in r["items"][:d.limit]]}
 
 
 def mcp_key(request: Request):
