@@ -69,7 +69,7 @@ For Rerun in Docker on Windows, make a key and start Proofdesk in PowerShell:
 $key = -join (1..2 | ForEach-Object { [guid]::NewGuid().ToString('N') })
 [Environment]::SetEnvironmentVariable('PROOFDESK_MCP_KEY', $key, 'User')
 $env:PROOFDESK_MCP_KEY = $key
-$key
+$key | Set-Clipboard
 .venv\Scripts\python app.py
 ```
 
