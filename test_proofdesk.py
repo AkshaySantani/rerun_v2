@@ -420,3 +420,18 @@ def test_mcp_read_record(cl, monkeypatch):
     assert call(cl, "read_record", member_id=2)["items"] == []
     assert "No member" in call(cl, "read_record", member_id=99)
     assert "limit" in call(cl, "read_record", limit=0)
+
+
+def test_mcp_save_published_post(cl, monkeypatch):
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", KEY)
+    draft = POST + "!"
+    assert not call(cl, "check_similarity", client="Clay Co", text=draft)["too_similar"]
+    assert call(cl, "save_published_post", client="clay co", text=f" {POST} ")["saved"]
+    assert call(cl, "save_published_post", client="Clay Co", text=POST) == {"client": "Clay Co", "saved": False, "already_there": True}
+    assert call(cl, "check_similarity", client="Clay Co", text=draft)["too_similar"]
+    assert not call(cl, "check_similarity", client="My business", text=draft)["too_similar"]
+    saved = [i for i in call(cl, "read_record")["items"] if i["action"].startswith("saved a published post")]
+    assert [(i["target"], i["detail"], i["who"]) for i in saved] == [("Clay Co", POST, None)]
+    assert "Clients:" in call(cl, "save_published_post", client="Nobody", text=POST)
+    assert "text" in call(cl, "save_published_post", client="Clay Co", text="  ")
+    assert rpc(cl, "tools/call", {"name": "save_published_post", "arguments": {"client": "Clay Co", "text": OTHER}}, key="x" * 40).status_code == 401

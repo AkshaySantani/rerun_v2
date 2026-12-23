@@ -56,9 +56,10 @@ If a connection drops halfway, Proofdesk does not send again. It asks a person t
 
 ## Use it from another assistant app (MCP)
 
-Proofdesk is an MCP server at `/mcp` (streamable HTTP, `Authorization: Bearer <key>`). It is off until you set `PROOFDESK_MCP_KEY`. It has two tools, and neither changes anything:
+Proofdesk is an MCP server at `/mcp` (streamable HTTP, `Authorization: Bearer <key>`). It is off until you set `PROOFDESK_MCP_KEY`. It has three tools:
 
 - `check_similarity`: compares a draft with a client's earlier, approved and waiting posts. 60% or more is too similar.
+- `save_published_post`: keeps a published post, so later drafts are compared with it. It can add posts, not change, delete or publish them. The same text is kept once.
 - `read_record`: who changed what, member by member, with commits. Email addresses of members are left out of the people list.
 
 The key opens the record of every team and the text of every client's posts, and the other app passes what it reads to its own model. Give the key only to apps you trust with that.
