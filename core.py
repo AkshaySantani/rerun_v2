@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS asks(id INTEGER PRIMARY KEY, brief_id INTEGER NOT NUL
   payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', answer TEXT NOT NULL DEFAULT '', decided_by INTEGER REFERENCES members, at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS connections(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, url TEXT NOT NULL,
   key_env TEXT NOT NULL, headers TEXT NOT NULL, ask_first INTEGER NOT NULL DEFAULT 1, enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS rerun_people(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'record is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'record is append-only'); END;
@@ -63,7 +64,11 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events BEGIN SELE
 # Columns added after the first release, so an existing database keeps working.
 ADDED = {
     "members": {"teams": "TEXT NOT NULL DEFAULT ''"},  # comma-separated; empty means every team
-    "assistants": {"team": "TEXT NOT NULL DEFAULT ''", "model_id": "INTEGER REFERENCES models", "active": "INTEGER NOT NULL DEFAULT 1"},
+    "assistants": {"team": "TEXT NOT NULL DEFAULT ''", "model_id": "INTEGER REFERENCES models", "active": "INTEGER NOT NULL DEFAULT 1",
+                   # Model ids in the order to try, and the kinds of work it does without asking; empty means the shared order and ask about all.
+                   "model_ids": "TEXT NOT NULL DEFAULT ''", "no_ask": "TEXT NOT NULL DEFAULT ''", "no_ask_by": "INTEGER REFERENCES members"},
+    # person: someone known only in another app. ref: that app's id for the event, so a repeat is kept once.
+    "events": {"person": "TEXT NOT NULL DEFAULT ''", "ref": "TEXT NOT NULL DEFAULT ''"},
     "briefs": {"parent_id": "INTEGER REFERENCES briefs", "reported": "INTEGER NOT NULL DEFAULT 0"},
     "routines": {"days": "TEXT NOT NULL DEFAULT ''", "at_time": "TEXT NOT NULL DEFAULT ''", "hook": "TEXT NOT NULL DEFAULT ''"},
 }
@@ -99,6 +104,11 @@ def init():
     c.commit()
     c.close()
     with tx() as c:
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS events_ref ON events(ref) WHERE ref<>''")
+        # "Model to try first" became a full order: that model, then the others as they were.
+        for a in c.execute("SELECT id, model_id FROM assistants WHERE model_id IS NOT NULL").fetchall():
+            ids = [a["model_id"]] + [m["id"] for m in c.execute("SELECT id FROM models WHERE id<>? ORDER BY position,id", (a["model_id"],))]
+            c.execute("UPDATE assistants SET model_ids=?, model_id=NULL WHERE id=?", (",".join(map(str, ids)), a["id"]))
         # Model calls have no side effects, so an interrupted job is safe to run again.
         c.execute("UPDATE jobs SET state='queued' WHERE state='running'")
         # An approved action may already have happened, so tell the assistant instead of repeating it.
@@ -111,9 +121,9 @@ def init():
         c.execute("UPDATE proofs SET state='unknown', note='Proofdesk stopped while sending. Check the channel.' WHERE state='sending'")
 
 
-def log(c, member_id, action, target, detail=""):
-    c.execute("INSERT INTO events(at,member_id,action,target,detail) VALUES(?,?,?,?,?)",
-              (time.time(), member_id, action, target, detail))
+def log(c, member_id, action, target, detail="", person="", ref=""):
+    c.execute("INSERT INTO events(at,member_id,action,target,detail,person,ref) VALUES(?,?,?,?,?,?,?)",
+              (time.time(), member_id, action, target, detail, person, ref))
 
 
 # ---------- similarity ----------
@@ -275,11 +285,14 @@ def ask_openai_style(model, system, prompt):
 ADAPTERS = {"claude_cli": ask_claude_cli, "codex_cli": ask_codex_cli, "openai": ask_openai_style}
 
 
-def ask(system, prompt, prefer=None):
-    """Try models in order. Returns (text, model name). Raises LimitError when the only way forward is to wait."""
+def ask(system, prompt, order=()):
+    """Try the models in `order` (ids), or all of them in the shared order. Returns (text, model name). Raises LimitError when the only way forward is to wait."""
     with tx() as c:
         models = [dict(m) for m in c.execute("SELECT * FROM models WHERE enabled=1 ORDER BY position,id")]
-    models.sort(key=lambda m: m["id"] != prefer)  # stable: the rest keep their order
+    if order:
+        models = sorted((m for m in models if m["id"] in order), key=lambda m: order.index(m["id"]))
+        if not models:
+            raise ModelError("None of this assistant's models is switched on. Choose others under Edit.")
     if not models:
         raise ModelError("No model is switched on. Add one in Setup.")
     limited_accounts, waits, errors = {}, [], []
@@ -321,13 +334,13 @@ def publish(proof_id, member_id, shown_text, override=False, auto=False):
     """Check, claim, then send exactly the text the approver saw, once."""
     held = None
     with tx() as c:
-        p = c.execute("""SELECT p.*, c.name client, c.webhook_url, c.daily_cap, b.auto_by FROM proofs p
-                         JOIN clients c ON c.id=p.client_id JOIN briefs b ON b.id=p.brief_id WHERE p.id=?""", (proof_id,)).fetchone()
+        p = c.execute("""SELECT p.*, c.name client, c.webhook_url, c.daily_cap, b.auto_by, a.no_ask, a.no_ask_by FROM proofs p
+                         JOIN clients c ON c.id=p.client_id JOIN briefs b ON b.id=p.brief_id JOIN assistants a ON a.id=b.assistant_id WHERE p.id=?""", (proof_id,)).fetchone()
         if not p or p["state"] != "pending":
             raise Held("This proof has already been handled.")
         if p["body"] != shown_text:
             raise Held("The text changed since you opened it. Read it again before approving.")
-        if auto and p["auto_by"] != member_id:
+        if auto and member_id not in (p["auto_by"], p["no_ask_by"] if "posts" in p["no_ask"].split(",") else None):
             raise Held("Approval was switched back on.")
         score, match = closest(c, p["client_id"], p["body"], proof_id)
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

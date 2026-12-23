@@ -246,8 +246,18 @@ def tool(usage, about):
 
 # Each action gets b (chat, assistant and client in one row) and the model's arguments.
 # `ok` is True once a person has approved this exact call.
-def gate(b, ok, title):
-    if not ok and not b["auto_by"]:
+KINDS = {"posts": "publishes posts", "apps": "changes things in connected apps", "browser": "clicks or types on websites",
+         "handbook": "saves handbook pages", "routines": "sets up routines", "hiring": "hires assistants"}
+KIND_OF = {"call_api": "apps", "mcp_call": "apps", "browser_click": "browser", "browser_type": "browser", "write_page": "handbook", "hire": "hiring"}
+
+
+def approver(b, kind):
+    """The member who said this kind of work needs no asking, for the whole chat or for this assistant."""
+    return b["auto_by"] or (b["no_ask_by"] if kind in b["no_ask"].split(",") else None)
+
+
+def gate(b, ok, title, kind):
+    if not ok and not approver(b, kind):
         raise NeedsApproval(title)
 
 
@@ -269,7 +279,7 @@ def browser_change(b, ok):
     with tx() as c:
         if c.execute("SELECT 1 FROM asks WHERE brief_id=? AND title=? AND state='done' AND answer='approved'", (b["id"], title)).fetchone():
             return
-    gate(b, ok, title)
+    gate(b, ok, title, "browser")
 
 
 @tool('{"number"}', "Click a numbered thing in your browser.")
@@ -318,7 +328,7 @@ def hire(b, a, ok):
         raise ToolError("Give a name and a job.")
     if b["team"]:
         team = b["team"]
-    gate(b, ok, f"Hire {name}")
+    gate(b, ok, f"Hire {name}", "hiring")
     with tx() as c:
         if c.execute("SELECT 1 FROM assistants WHERE lower(name)=lower(?)", (name,)).fetchone():
             raise ToolError("That name is taken.")
@@ -368,7 +378,7 @@ def write_page(b, a, ok):
         if c.execute("SELECT 1 FROM pages WHERE title=?", (title,)).fetchone() and not \
            c.execute(f"SELECT 1 FROM pages WHERE title=? AND {where}", (title, team)).fetchone():
             raise ToolError("That title is taken.")
-    gate(b, ok, f"Save handbook page: {title}")
+    gate(b, ok, f"Save handbook page: {title}", "handbook")
     with tx() as c:
         save_page(c, title, body, b["assistant"], b["team"])
         log(c, None, "wrote a page", title, body)
@@ -466,7 +476,7 @@ def call_api(b, a, ok):
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
         raise ToolError("Unknown method.")
     if method != "GET" and conn["ask_first"]:
-        gate(b, ok, f"{method} {a['path']} in {conn['name']}")
+        gate(b, ok, f"{method} {a['path']} in {conn['name']}", "apps")
     return http_call(conn, method, str(a["path"]), a.get("body"))
 
 
@@ -480,7 +490,7 @@ def mcp_tools(b, a, ok):
 def mcp_call(b, a, ok):
     conn = get_conn(a["app"], "mcp")
     if conn["ask_first"]:
-        gate(b, ok, f"Use {a['name']} in {conn['name']}")
+        gate(b, ok, f"Use {a['name']} in {conn['name']}", "apps")
     out = Mcp(conn).send("tools/call", {"name": str(a["name"]), "arguments": a.get("arguments") or {}})
     text = "\n".join(p.get("text", f"[{p.get('type')}]") for p in out.get("content", []))
     return ("The app reported a problem: " if out.get("isError") else "") + text
@@ -493,9 +503,9 @@ def add_routine(b, a, ok):
         raise ToolError("Use days like mon,wed and a time like 09:00.")
     if not 0 <= r["every_hours"] <= 744 or not (r["at_time"] or r["every_hours"]):
         raise ToolError("Give every_hours, or a time.")
-    gate(b, ok, f"Repeat: {str(a['request'])[:150]}")
+    gate(b, ok, f"Repeat: {str(a['request'])[:150]}", "routines")
     with tx() as c:
-        who = b["auto_by"] or c.execute("SELECT decided_by FROM asks WHERE id=?", (ok,)).fetchone()[0]
+        who = approver(b, "routines") or c.execute("SELECT decided_by FROM asks WHERE id=?", (ok,)).fetchone()[0]
         c.execute("INSERT INTO routines(brief_id,prompt,every_hours,next_run,member_id,days,at_time) VALUES(?,?,?,?,?,?,?)",
                   (b["id"], str(a["request"]), r["every_hours"], next_run(r), who, r["days"], r["at_time"]))
         log(c, who, "added routine", b["title"], str(a["request"]))
@@ -538,15 +548,16 @@ def due_routines():
 
 
 # ---------- the loop ----------
-BRIEF = """SELECT b.*, c.name client, c.voice, a.name assistant, a.instructions, a.memory, a.team, a.model_id FROM briefs b
+BRIEF = """SELECT b.*, c.name client, c.voice, a.name assistant, a.instructions, a.memory, a.team, a.model_ids, a.no_ask, a.no_ask_by FROM briefs b
            JOIN clients c ON c.id=b.client_id JOIN assistants a ON a.id=b.assistant_id WHERE b.id=?"""
 
 
 def load(c, brief_id):
     b = dict(c.execute(BRIEF, (brief_id,)).fetchone())
     # The approval switch only counts while the person who set it can still sign in.
-    if b["auto_by"] and not c.execute("SELECT 1 FROM members WHERE id=? AND active=1", (b["auto_by"],)).fetchone():
-        b["auto_by"] = None
+    for k in ("auto_by", "no_ask_by"):
+        if b[k] and not c.execute("SELECT 1 FROM members WHERE id=? AND active=1", (b[k],)).fetchone():
+            b[k] = None
     return b
 
 
@@ -645,15 +656,20 @@ def run_next():
             fail(c, job["id"], f"Stopped after {MAX_STEPS} steps. Send a message to continue.")
             report_up(c, b, "Stopped: this task took too many steps.")
             return True
+        if job["state"] == "waiting":
+            log(c, None, "carried on with a task", b["title"], f"{b['assistant']}, after the limit reset")
         c.execute("UPDATE jobs SET state='running', note='' WHERE id=?", (job["id"],))
         thread = c.execute("SELECT * FROM (SELECT * FROM messages WHERE brief_id=? ORDER BY id DESC LIMIT 40) ORDER BY id", (b["id"],)).fetchall()
+        if not any(m["role"] == "user" for m in thread):  # a long task must never lose sight of what was asked
+            thread = c.execute("SELECT * FROM messages WHERE brief_id=? AND role='user' ORDER BY id DESC LIMIT 1", (b["id"],)).fetchall() + thread
         system = system_prompt(c, b)
     prompt = "\n\n".join(f"{'Result of ' if m['role'] == 'tool' else ''}{m['author']}: {m['body'][:12000]}" for m in thread) + f"\n\nReply as {b['assistant']}."
     try:
-        text, used = core.ask(system, prompt, b["model_id"])
+        text, used = core.ask(system, prompt, [int(i) for i in b["model_ids"].split(",") if i])
     except core.LimitError as e:
         with tx() as c:
             c.execute("UPDATE jobs SET state='waiting', run_after=?, note=? WHERE id=?", (e.until, str(e), job["id"]))
+            log(c, None, "paused a task", b["title"], f"{b['assistant']}: {e}. The chat is kept and carries on by itself after {datetime.fromtimestamp(e.until):%d %b, %H:%M}.")
         return True
     except core.ModelError as e:
         with tx() as c:
@@ -673,9 +689,9 @@ def run_next():
             made.append((pid, body))
         log(c, None, "wrote a reply", b["title"], f"{b['assistant']} with {used}, {len(made)} proof(s), {len(acts)} action(s)")
         b = load(c, b["id"])  # the approval switch may have changed while the model was writing
-    for pid, body in made if b["auto_by"] else []:
+    for pid, body in made if approver(b, "posts") else []:
         try:
-            core.publish(pid, b["auto_by"], body, auto=True)
+            core.publish(pid, approver(b, "posts"), body, auto=True)
         except core.Held:
             pass  # the reason is saved on the proof, which stays pending for a person
 
@@ -698,8 +714,8 @@ def run_next():
         with tx() as c:
             if result is not None:
                 add_result(c, b["id"], name, result)
-            if b["auto_by"] and name in ("call_api", "mcp_call", "browser_click", "browser_type", "write_page", "hire"):
-                log(c, b["auto_by"], "approved automatically", f"{name} in {b['title']}", raw[:4000])
+            if name in KIND_OF and approver(b, KIND_OF[name]):
+                log(c, approver(b, KIND_OF[name]), "approved automatically", f"{name} in {b['title']}", raw[:4000])
     with tx() as c:
         c.execute("UPDATE jobs SET state='done', note=? WHERE id=?", (used, job["id"]))
         if acts:

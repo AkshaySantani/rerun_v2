@@ -49,7 +49,13 @@ function teamPage() {
     mine && h("section.block", {}, h("h2", {}, "Ready to hire"), h("p.soft", {}, "Each one starts by asking you what it needs."),
       Object.entries(Object.groupBy(S.roles.map((r, i) => ({ ...r, i })), r => r.team)).map(([t, rs]) => h("details", {}, h("summary", {}, `${t}, ${rs.length}`),
         rs.map(r => h("div.row.spread.hire", {}, h("div.grow", {}, h("strong", {}, r.name), h("p.soft", {}, r.instructions)),
-          btn("Hire", act(async () => { const n = await api("POST", "hire", { role: r.i }); if (n.brief_id) { briefId = n.brief_id; tab = "desk"; } }, "Hired")))))))));
+          btn("Hire", () => ask(`Hire ${r.name}`, choiceFields(), async d => { const n = await api("POST", "hire", { role: r.i, ...choices(d) }); if (n.brief_id) { briefId = n.brief_id; tab = "desk"; } }, "Hire")))))))));
+}
+function asksText(a) {
+  const free = a.no_ask.split(",").filter(Boolean), setter = by(S.members, a.no_ask_by);
+  if (!free.length) return "Asks for approval before every action that changes something.";
+  if (!setter?.active) return "Asks for approval before every action, because the person who switched that off can no longer sign in.";
+  return `Does not ask before it ${free.map(k => S.kinds[k]).join(", ")}. Set by ${setter.name}. Similar posts and posts over the daily limit still stop for a person.`;
 }
 function chatWith(a) {
   ask(`Chat with ${a.name}`, [["title", "What is it for?"], ["client_id", "Client", { ids: 1, options: S.clients.map(c => [c.id, c.name]) }]],
@@ -63,6 +69,8 @@ function assistantPage(id) {
   return page(`assistants/${id}`, a => [
     head(a.name, btn("All assistants", () => { assistantId = null; draw(); }), S.me.role === "owner" && btn("Edit", () => assistantForm(a)), a.active && btn("Chat", () => chatWith(a), ".main")),
     h("section.block", {}, h("h2", {}, "Job"), h("p.text", {}, a.instructions), h("h2", {}, "Remembers"), h("p.text", {}, a.memory || "Nothing yet. Tell it something in a chat and ask it to remember.")),
+    h("section.block", {}, h("h2", {}, "Approvals and models"),
+      h("p", {}, asksText(a)), h("p", {}, a.model_ids ? `Models: ${a.model_ids.split(",").map(i => by(S.models, Number(i)).name).join(", then ")}.` : "Models: the shared order in Setup.")),
     h("section.block", {}, h("div.row.spread", {}, h("h2", {}, "Skills"), btn("Teach a skill", () => skillForm(a))),
       a.skills.length ? a.skills.map(k => h("details", {}, h("summary", {}, k.name), h("p.text", {}, k.body), h("div.row", {}, btn("Edit", () => skillForm(a, k)), btn("Remove", act(() => api("DELETE", `skills/${k.id}`), "Removed"))))) : h("p.soft", {}, "Write down the steps of a job and it will follow them each time.")),
     h("section.block", {}, h("h2", {}, "Routines"), a.routines.length ? a.routines.map(r => h("div.row.spread", {}, h("span", {}, `${rhythm(r)}: ${r.prompt.slice(0, 90)}`), btn(r.chat, () => openChat(r.brief_id), ".plain"))) : h("p.soft", {}, "Add one from any chat.")),

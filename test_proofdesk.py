@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -435,3 +437,134 @@ def test_mcp_save_published_post(cl, monkeypatch):
     assert "Clients:" in call(cl, "save_published_post", client="Nobody", text=POST)
     assert "text" in call(cl, "save_published_post", client="Clay Co", text="  ")
     assert rpc(cl, "tools/call", {"name": "save_published_post", "arguments": {"client": "Clay Co", "text": OTHER}}, key="x" * 40).status_code == 401
+
+
+def assistant(**kw):
+    return {"name": "Social writer", "instructions": "Write"} | kw
+
+
+def test_approvals_are_chosen_per_assistant_and_kind(cl, monkeypatch):
+    sent = hook(monkeypatch)
+    aid = cl.post("/api/assistants", json=assistant(no_ask=["posts"])).json()["id"]
+    cl.post("/api/briefs", json={"title": "Own", "client_id": 2, "assistant_id": aid})
+
+    def reply(text):
+        says(monkeypatch, text)
+        cl.post("/api/briefs/3/messages", json={"body": "go"})
+        agent.run_next()
+        return cl.get("/api/briefs/3").json()
+    b = reply(f'<post>{POST}</post><act tool="write_page">{{"title": "Tone", "body": "Warm"}}</act>')
+    assert sent == [POST] and b["proofs"][0]["decided_name"] == "Asha"
+    assert [a["state"] for a in b["asks"]] == ["pending"]  # pages were not waived
+    assert reply(f"<post>{POST} now</post>")["proofs"][0]["state"] == "pending"  # too similar still stops
+    cl.put(f"/api/assistants/{aid}", json=assistant())
+    assert reply(f"<post>{OTHER}</post>")["proofs"][0]["state"] == "pending" and sent == [POST]
+    text = cl.get("/api/record?kind=approval").text
+    assert "Does not ask before it: publishes posts" in text and "Does not ask before it: nothing" in text
+    assert cl.post("/api/assistants", json=assistant(no_ask=["everything"])).status_code == 422
+
+
+def test_waiver_ends_with_the_person_who_gave_it(cl, monkeypatch):
+    sent = hook(monkeypatch)
+    cl.post("/api/members", json={"name": "Ben", "email": "ben@x.test", "password": "password2", "role": "owner"})
+    cl.post("/api/login", json={"email": "ben@x.test", "password": "password2"})
+    cl.put("/api/assistants/1", json=assistant(no_ask=["posts"]))
+    cl.post("/api/login", json={"email": "asha@x.test", "password": "password1"})
+    cl.put("/api/members/2", json={"name": "Ben", "email": "ben@x.test", "role": "owner", "active": False})
+    assert write(cl, monkeypatch, POST)["proofs"][0]["state"] == "pending" and sent == []
+    cl.put("/api/assistants/1", json=assistant(no_ask=["posts"]))  # Asha takes it over
+    write(cl, monkeypatch, OTHER)
+    assert sent == [OTHER]
+
+
+def test_hiring_asks_for_choices(cl):
+    aid = cl.post("/api/hire", json={"role": 0, "no_ask": ["browser"], "model_ids": [2]}).json()["id"]
+    a = next(x for x in cl.get("/api/state").json()["assistants"] if x["id"] == aid)
+    assert (a["no_ask"], a["model_ids"], a["no_ask_by"]) == ("browser", "2", 1)
+
+
+def test_each_assistant_has_its_own_model_order(cl, monkeypatch):
+    until = time.time() + 1000
+    cl.put("/api/assistants/1", json=assistant(model_ids=[2, 1]))
+    used = says(monkeypatch, core.LimitError("out", until), "hi")
+    cl.post("/api/briefs/2/messages", json={"body": "hi"})
+    agent.run_next()
+    assert used == ["Claude Haiku", "Claude Sonnet"]
+    cl.put("/api/assistants/1", json=assistant(model_ids=[2]))  # nothing outside the list is used
+    used = says(monkeypatch, core.LimitError("out", until))
+    cl.post("/api/briefs/2/messages", json={"body": "hi"})
+    agent.run_next()
+    assert used == ["Claude Haiku"] and cl.get("/api/briefs/2").json()["job"]["state"] == "waiting"
+    assert cl.put("/api/assistants/1", json=assistant(model_ids=[99])).status_code == 422
+    assert "Claude Haiku, then Claude Sonnet" in cl.get("/api/record").text
+
+
+def test_a_long_task_keeps_its_request_through_a_limit(cl, monkeypatch):
+    seen, until = [], time.time() + 1000
+
+    def fake(m, system, prompt):
+        seen.append(prompt)
+        if len(seen) <= 2:
+            raise core.LimitError("out", until)
+        return "done"
+    monkeypatch.setitem(core.ADAPTERS, "claude_cli", fake)
+    cl.post("/api/briefs/2/messages", json={"body": "Plan the KILN-42 launch"})
+    with core.tx() as c:
+        for i in range(45):
+            agent.add_result(c, 2, "read_web", f"step {i}")
+    agent.run_next()
+    core.init()  # the computer restarted while it waited
+    assert agent.run_next() is False
+    monkeypatch.setattr(core.time, "time", lambda: until + 1)
+    assert agent.run_next()
+    assert "KILN-42" in seen[-1] and "step 44" in seen[-1]
+    did = [i["action"] for i in cl.get("/api/record?kind=task").json()["items"]]
+    assert "paused a task" in did and "carried on with a task" in did
+
+
+def test_model_to_try_first_becomes_an_order(cl):
+    with core.tx() as c:
+        c.execute("UPDATE assistants SET model_id=2")
+    core.init()
+    core.init()
+    assert cl.get("/api/state").json()["assistants"][0]["model_ids"] == "2,1"
+
+
+def rerun(cl, type, id, secret="whsec_" + "s" * 30, at=None, **data):
+    body = json.dumps({"id": id, "type": type, "coworker": {"id": "c1", "name": "Caption Writer"}} | data).encode()
+    t = str(int(at or time.time()))
+    sign = hmac.new(secret.encode(), t.encode() + b"." + body, hashlib.sha256).hexdigest()
+    return cl.post("/rerun-events", content=body, headers={"Rerun-Signature": f"t={t},v1={sign}"}).status_code
+
+
+def test_rerun_events_reach_the_record(cl, monkeypatch):
+    monkeypatch.delenv("PROOFDESK_RERUN_SECRET", raising=False)
+    assert rerun(cl, "run.started", "e0") == 503
+    monkeypatch.setenv("PROOFDESK_RERUN_SECRET", "whsec_" + "s" * 30)
+    assert rerun(cl, "run.started", "e0", secret="whsec_wrong") == 401
+    assert rerun(cl, "run.started", "e0", at=time.time() - 400) == 401
+    assert cl.post("/rerun-events", content=b"{}").status_code == 401
+    ash = {"id": "u1", "name": "Ashutosh"}
+    assert rerun(cl, "approval.requested", "e1", request={"summary": "Post the Friday caption"}) == 200
+    for _ in range(2):  # Rerun sends an event again after a slow answer
+        assert rerun(cl, "approval.approved", "e2", answer={"kind": "approval", "by": ash}) == 200
+    rerun(cl, "approval.refused", "e3", answer={"by": ash})
+    rerun(cl, "run.started", "e4", run={"starter": {"kind": "person", "id": "u1"}})
+    rerun(cl, "run.failed", "e5", run={"resumes_at": "2026-12-23T16:40:00Z"})
+    for odd in ({"run": None}, {"answer": {"by": "x"}}, {"coworker": None}):
+        assert rerun(cl, "approval.approved", f"o{odd}", **odd) == 200
+    assert rerun(cl, "message.created", "e9") == 200
+    r = cl.get("/api/record?person=Ashutosh (Rerun)").json()
+    assert [(i["action"], i["kind"]) for i in r["items"]] == [("started a task", "task"), ("declined", "approval"), ("approved", "approval")]
+    assert "Post the Friday caption" in r["items"][-1]["detail"]
+    me = next(p for p in r["people"] if p["name"] == "Ashutosh (Rerun)")
+    assert (me["tasks"], me["approved"], me["declined"]) == (1, 1, 1)
+    assert "Carries on by itself" in cl.get("/api/record?kind=task").text
+
+
+def test_restricted_member_cannot_read_rerun_people(cl, monkeypatch):
+    monkeypatch.setenv("PROOFDESK_RERUN_SECRET", "whsec_" + "s" * 30)
+    rerun(cl, "approval.approved", "e2", answer={"by": {"id": "u1", "name": "Ashutosh"}})
+    cl.post("/api/members", json={"name": "Ben", "email": "ben@x.test", "password": "password2", "teams": "Sales"})
+    cl.post("/api/login", json={"email": "ben@x.test", "password": "password2"})
+    assert cl.get("/api/record?person=Ashutosh (Rerun)").json()["items"] == []

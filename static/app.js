@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-let S = null, B = null, tab = "desk", briefId = null, who = null, last = "";
+let S = null, B = null, tab = "desk", briefId = null, who = null, recordKind = "", last = "";
 
 // Text always goes in as text nodes, so model output can never become markup.
 function h(tag, props, ...kids) {
@@ -204,14 +204,18 @@ function desk() {
 }
 
 // ---------- record ----------
+const RECORD_KINDS = [["", "Everything"], ["approval", "Approvals"], ["task", "Tasks"], ["change", "Changes"], ["commit", "Commits"]];
 function recordPage() {
-  const box = h("div", {}, h("p", {}, "Loading"));
-  api("GET", "record" + (who ? `?member_id=${who}` : "")).then(r => box.replaceChildren(
-    h("div.block.scroll", {}, h("div.row.spread", {}, h("h1", {}, "Who changed what"), who && btn("Show everyone", () => { who = null; draw(); })),
-      h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Member"), ["Changes", "Approved", "Commits"].map(t => h("th.num", {}, t)))),
-        h("tbody", {}, r.people.map(p => h("tr", {}, h("td", {}, btn(p.name, () => { who = p.id; draw(); }, ".plain")), [p.changes, p.approved, p.commits].map(n => h("td.num", {}, n)))))),
+  const box = h("div", {}, h("p", {}, "Loading")), q = new URLSearchParams();
+  if (who) q.set(who.id ? "member_id" : "person", who.id || who.name);
+  if (recordKind) q.set("kind", recordKind);
+  api("GET", `record?${q}`).then(r => box.replaceChildren(
+    h("div.block.scroll", {}, h("div.row.spread", {}, h("h1", {}, "Who did what"), who && btn("Show everyone", () => { who = null; draw(); })),
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Member"), ["Tasks", "Approved", "Declined", "All entries", "Commits"].map(t => h("th.num", {}, t)))),
+        h("tbody", {}, r.people.map(p => h("tr", {}, h("td", {}, btn(p.name, () => { who = p; draw(); }, ".plain")), [p.tasks, p.approved, p.declined, p.changes, p.commits].map(n => h("td.num", {}, n)))))),
       h("p.soft", {}, "Commits are matched to members by email. The record cannot be edited or deleted here.")),
-    h("div.block.scroll", {}, r.items.length ? h("table", {}, h("tbody", {}, r.items.map(i => h("tr", {}, h("td", { style: "white-space:nowrap" }, when(i.at)),
+    h("div.block.scroll", {}, h("nav.row", { "aria-label": "Show" }, RECORD_KINDS.map(([k, t]) => h("button", { type: "button", "aria-pressed": String(recordKind === k), onclick: () => { recordKind = k; draw(); } }, t))),
+      r.items.length ? h("table", {}, h("tbody", {}, r.items.map(i => h("tr", {}, h("td", { style: "white-space:nowrap" }, when(i.at)),
       h("td", {}, h("strong", {}, i.who || "Proofdesk"), ` ${i.action}: ${i.target}`,
         i.detail && (i.detail.length > 120 || i.detail.includes("\n") ? h("details", {}, h("summary", {}, "Show details"), h("p.text", {}, i.detail)) : h("p.text.soft", {}, i.detail))))))) : h("p", {}, "Nothing recorded yet."))
   )).catch(e => box.replaceChildren(h("p.error", {}, e.message)));
@@ -230,8 +234,23 @@ function assistantForm(a) {
   ask(a ? `Edit ${a.name}` : "Add assistant", [["name", "Name", { value: a?.name }], ["instructions", "Job", { type: "area", value: a?.instructions }],
     ["team", "Team", { value: a?.team, required: false, hint: "Only members of this team can see it. Leave empty to share with everyone." }],
     ["memory", "Things to remember", { type: "area", value: a?.memory, required: false }],
-    ["model_id", "Model to try first", { ids: 1, nullable: 1, value: a?.model_id ?? 0, options: [[0, "Use the shared order"], ...S.models.map(m => [m.id, m.name])] }],
-    ["active", "Working", { type: "checkbox", value: a ? a.active : true }]], put("assistants", a), "Save assistant");
+    ["active", "Working", { type: "checkbox", value: a ? a.active : true }], ...choiceFields(a)], d => put("assistants", a)(choices(d)), "Save assistant");
+}
+// The same questions when an assistant is created, hired or edited.
+function choiceFields(a) {
+  const free = (a?.no_ask || "").split(","), order = (a?.model_ids || "").split(",").filter(Boolean).map(Number);
+  return [...Object.entries(S.kinds).map(([k, t]) => [`ask_${k}`, `Ask for approval before it ${t}`, { type: "checkbox", value: !free.includes(k) }]),
+    ...S.models.slice(0, Math.max(5, order.length)).map((m, i) => [`model_${i}`, i ? `Then, model ${i + 1}` : "Model to use first", { ids: 1, value: order[i] ?? 0,
+      options: [[0, i ? "None" : "Use the shared order"], ...S.models.map(m => [m.id, m.enabled ? m.name : `${m.name} (off)`])], hint: i ? "" : "When a model reaches its limit, the next one below takes over. If none is left, the task waits and carries on after the reset." }])];
+}
+function choices(d) {
+  const out = { no_ask: [], model_ids: [] };
+  for (const [k, v] of Object.entries(d)) {
+    if (k.startsWith("ask_")) { if (!v) out.no_ask.push(k.slice(4)); }
+    else if (k.startsWith("model_")) { if (v && !out.model_ids.includes(v)) out.model_ids.push(v); }
+    else out[k] = v;
+  }
+  return out;
 }
 function modelForm(m) {
   ask(m ? `Edit ${m.name}` : "Add model", [["name", "Name", { value: m?.name }],

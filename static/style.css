@@ -81,3 +81,4 @@ dialog{border:0;padding:1.5rem;width:min(560px,calc(100% - 2rem));color:var(--in
 section>.proof{margin-top:.6rem}.thread .proof{border:1px solid var(--line);margin:.4rem}
 a{color:var(--blue)}
 @media(max-width:800px){.hero{grid-template-columns:minmax(0,1fr)}.welcome{padding-top:2rem}header.top nav{flex-wrap:wrap;flex:auto}}
+[aria-pressed=true],[aria-pressed=true]:hover{background:var(--ink);color:#fff}
