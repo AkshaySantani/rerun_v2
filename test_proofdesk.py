@@ -348,3 +348,73 @@ def test_claude_gets_the_whole_chat(monkeypatch, prompt):
         return SimpleNamespace(stdout=json.dumps({"is_error": False, "result": "ok"}), stderr="")
     monkeypatch.setattr(core.subprocess, "run", run)
     assert core.ask_claude_cli({"model": "sonnet"}, "rules", prompt) == "ok"
+
+
+KEY = "k" * 40
+
+
+def rpc(cl, method, params=None, key=KEY, **extra):
+    return cl.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}} | extra,
+                   headers={"Authorization": f"Bearer {key}", "Host": "host.docker.internal:8000"})
+
+
+def call(cl, name, **args):
+    r = rpc(cl, "tools/call", {"name": name, "arguments": args}).json()["result"]
+    text = r["content"][0]["text"]
+    return text if r["isError"] else json.loads(text)
+
+
+def test_mcp_server_needs_its_key(cl, monkeypatch):
+    monkeypatch.delenv("PROOFDESK_MCP_KEY", raising=False)
+    assert rpc(cl, "tools/list").status_code == 503
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", "short")
+    assert rpc(cl, "tools/list", key="short").status_code == 503
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", KEY)
+    # The signed-in owner's cookie is on this client: it must not open the door.
+    assert cl.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401
+    assert rpc(cl, "tools/list", key=KEY + "x").status_code == 401
+    assert rpc(cl, "tools/list").status_code == 200
+    cl.cookies.clear()
+    assert rpc(cl, "tools/list").status_code == 200
+    assert cl.get("/api/record", headers={"Authorization": f"Bearer {KEY}"}).status_code == 401
+
+
+def test_mcp_server_protocol(cl, monkeypatch):
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", KEY)
+    assert rpc(cl, "initialize", {"protocolVersion": "2025-06-18"}).json()["result"]["protocolVersion"] == "2025-06-18"
+    assert rpc(cl, "initialize", {"protocolVersion": "1999-01-01"}).json()["result"]["protocolVersion"] == "2025-11-25"
+    assert rpc(cl, "notifications/initialized", id=None).status_code == 202
+    assert rpc(cl, "nope").json()["error"]["code"] == -32601
+    assert rpc(cl, "tools/call", {"name": "nope"}).json()["error"]["code"] == -32602
+    auth = {"Authorization": f"Bearer {KEY}"}
+    assert cl.get("/mcp", headers=auth).status_code == 405
+    for body in (b"{", b"[]", b'{"id":1}', b'{"id":1,"method":"ping","params":[]}'):
+        assert cl.post("/mcp", content=body, headers=auth).status_code == 400
+    assert cl.post("/mcp", content=b"x" * 200_001, headers=auth).status_code == 413
+
+
+def test_mcp_check_similarity(cl, monkeypatch):
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", KEY)
+    cl.post("/api/clients/2/library", json={"text": POST})
+    r = call(cl, "check_similarity", client="clay co", text=POST + "!")
+    assert r["too_similar"] and r["closest_post"] == POST and r["limit_percent"] == 60
+    assert not call(cl, "check_similarity", client="Clay Co", text=OTHER)["too_similar"]
+    assert not call(cl, "check_similarity", client="My business", text=POST)["too_similar"]
+    write(cl, monkeypatch, OTHER)  # a proof that still waits for approval counts too
+    assert call(cl, "check_similarity", client="Clay Co", text=OTHER)["too_similar"]
+    assert "Clay Co, My business" in call(cl, "check_similarity", client="Nobody", text=POST)
+    assert "text" in call(cl, "check_similarity", client="Clay Co")
+
+
+def test_mcp_read_record(cl, monkeypatch):
+    monkeypatch.setenv("PROOFDESK_MCP_KEY", KEY)
+    monkeypatch.setattr(web, "commits", lambda: [{"hash": "abc", "author": "Asha", "email": "asha@x.test", "at": "1", "subject": "First"}])
+    cl.post("/api/members", json={"name": "Ben", "email": "ben@x.test", "password": "password2"})
+    r = call(cl, "read_record")
+    assert [(p["name"], p["commits"]) for p in r["people"]] == [("Asha", 1), ("Ben", 0)]
+    assert r["items"][-1]["detail"] == "First" and "T" in r["items"][0]["at"]
+    assert "@x.test" not in json.dumps(r["people"])
+    assert len(call(cl, "read_record", limit=1)["items"]) == 1
+    assert call(cl, "read_record", member_id=2)["items"] == []
+    assert "No member" in call(cl, "read_record", member_id=99)
+    assert "limit" in call(cl, "read_record", limit=0)

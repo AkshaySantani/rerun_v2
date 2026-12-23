@@ -54,6 +54,29 @@ Give a client a webhook address. Proofdesk sends `{"id", "client", "text"}` as J
 
 If a connection drops halfway, Proofdesk does not send again. It asks a person to check the channel.
 
+## Use it from another assistant app (MCP)
+
+Proofdesk is an MCP server at `/mcp` (streamable HTTP, `Authorization: Bearer <key>`). It is off until you set `PROOFDESK_MCP_KEY`. It has two tools, and neither changes anything:
+
+- `check_similarity`: compares a draft with a client's earlier, approved and waiting posts. 60% or more is too similar.
+- `read_record`: who changed what, member by member, with commits. Email addresses of members are left out of the people list.
+
+The key opens the record of every team and the text of every client's posts, and the other app passes what it reads to its own model. Give the key only to apps you trust with that.
+
+For Rerun in Docker on Windows, make a key and start Proofdesk in PowerShell:
+
+```powershell
+$key = -join (1..2 | ForEach-Object { [guid]::NewGuid().ToString('N') })
+[Environment]::SetEnvironmentVariable('PROOFDESK_MCP_KEY', $key, 'User')
+$env:PROOFDESK_MCP_KEY = $key
+$key
+.venv\Scripts\python app.py
+```
+
+In Rerun, open **Vault & Apps**, **Custom**, **MCP server**. Address: `http://host.docker.internal:8000/mcp`. Paste the key under **API key**, leave it on **Bearer**, click **Add server**, then switch it on for a coworker.
+
+To check the connection from Rerun's container, run `docker exec rerun-engine-1 curl -s -X POST http://host.docker.internal:8000/mcp`. "Wrong or missing API key" means it gets through. If nothing answers, start Proofdesk with `HOST` set to `0.0.0.0`. That also opens it to other devices on your network, so keep Windows Firewall set to private networks only.
+
 ## Settings
 
 | Variable | Default | Meaning |
@@ -61,6 +84,7 @@ If a connection drops halfway, Proofdesk does not send again. It asks a person t
 | `HOST`, `PORT` | `127.0.0.1`, `8000` | Where it listens |
 | `PROOFDESK_DB` | `proofdesk.db` | Database file. Back this up. |
 | `PROOFDESK_ALLOW_PRIVATE` | off | Set to `1` to let assistants open addresses on your own network |
+| `PROOFDESK_MCP_KEY` | off | Key of 32 characters or more that lets another app use `/mcp` |
 | `PROOFDESK_REPO` | this folder | Git repository whose commits appear in the record |
 
 ## Before you put it online
